@@ -1,7 +1,13 @@
 import { describe, it } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
 import expect from 'expect';
 
-import { Blob, mockHTTPRuntime, ReadableStream } from './XMLHttpRequest';
+import {
+    Blob,
+    mockHTTPRuntime,
+    ReadableStream,
+    XMLHttpRequest
+} from './XMLHttpRequest';
 
 import { defaultHTTPRuntime, HTTPToolkit, parseBody } from '../source';
 
@@ -117,10 +123,11 @@ describe('HTTP Request', () => {
         const blob = new Blob([JSON.stringify({ name: 'KoAJAX' })], {
             type: 'application/json'
         });
+        const body = ReadableStream.from(blob.stream());
         const { response } = requestXHR({
             method: 'POST',
             path: '/201',
-            body: ReadableStream.from(blob.stream()),
+            body,
             responseType: 'json'
         });
         expect(await response).toEqual({
@@ -129,6 +136,136 @@ describe('HTTP Request', () => {
             headers: { 'Content-Type': 'application/json' },
             body: { name: 'KoAJAX' }
         });
+        expect(body.locked).toBe(false);
+    });
+
+    it('should map withCredentials to Fetch credentials', async () => {
+        const credentials: (RequestCredentials | undefined)[] = [];
+        const toolkit = new HTTPToolkit({
+            ...mockHTTPRuntime,
+            fetch: async (input, init) => {
+                credentials.push(init?.credentials);
+                return mockFetch(input, init);
+            }
+        });
+        for (const withCredentials of [undefined, false, true]) {
+            const { response } = toolkit.requestFetch({
+                path: 'https://example.com/1',
+                withCredentials
+            });
+            await response;
+        }
+        expect(credentials).toEqual(['same-origin', 'same-origin', 'include']);
+    });
+
+    it('should reject a pre-aborted XHR without sending', async () => {
+        let sends = 0;
+        class TrackingXHR extends XMLHttpRequest {
+            send(body: Parameters<XMLHttpRequest['send']>[0]) {
+                sends++;
+                super.send(body);
+            }
+        }
+        const toolkit = new HTTPToolkit({
+            ...mockHTTPRuntime,
+            XMLHttpRequest:
+                TrackingXHR as unknown as typeof globalThis.XMLHttpRequest
+        });
+        const controller = new AbortController();
+        const reason = new Error('cancelled before request');
+        controller.abort(reason);
+
+        const { response } = toolkit.requestXHR({
+            path: '/200',
+            signal: controller.signal
+        });
+        await expect(response).rejects.toBe(reason);
+        expect(sends).toBe(0);
+    });
+
+    it('should reject with the abort reason while buffering without sending', async () => {
+        let sends = 0;
+        class TrackingXHR extends XMLHttpRequest {
+            send(body: Parameters<XMLHttpRequest['send']>[0]) {
+                sends++;
+                super.send(body);
+            }
+        }
+        const toolkit = new HTTPToolkit({
+            ...mockHTTPRuntime,
+            XMLHttpRequest:
+                TrackingXHR as unknown as typeof globalThis.XMLHttpRequest
+        });
+        const controller = new AbortController();
+        const reason = new Error('cancelled during buffering');
+        let cancelled: unknown;
+        const body = new ReadableStream<Uint8Array>({
+            cancel(reason) {
+                cancelled = reason;
+            }
+        });
+        const { response } = toolkit.requestXHR({
+            method: 'POST',
+            path: '/201',
+            body,
+            signal: controller.signal
+        });
+        await setTimeout(0);
+        controller.abort(reason);
+        await expect(response).rejects.toBe(reason);
+
+        await setTimeout(0);
+        expect(sends).toBe(0);
+        expect(cancelled).toBe(reason);
+        expect(body.locked).toBe(false);
+    });
+
+    it('should reject with the abort reason after an XHR has started', async () => {
+        const controller = new AbortController();
+        const reason = new Error('cancelled in flight');
+        const { response } = requestXHR({
+            path: '/200',
+            signal: controller.signal
+        });
+        await Promise.resolve();
+        controller.abort(reason);
+
+        await expect(response).rejects.toBe(reason);
+    });
+
+    it('should reject when aborted while parsing the XHR response', async () => {
+        const toolkit = new HTTPToolkit(mockHTTPRuntime);
+        let finish!: () => void;
+        let started!: () => void;
+        const parsing = new Promise<void>(resolve => (started = resolve));
+        toolkit.parseBody = async <T>() => {
+            started();
+            await new Promise<void>(resolve => (finish = resolve));
+            return {} as T;
+        };
+        const controller = new AbortController();
+        const reason = new Error('cancelled during parsing');
+        const { response } = toolkit.requestXHR({
+            path: '/200',
+            signal: controller.signal
+        });
+        await parsing;
+        controller.abort(reason);
+        await expect(response).rejects.toBe(reason);
+        finish();
+    });
+
+    it('should reject when the XHR request body stream fails', async () => {
+        const reason = new Error('body stream failed');
+        const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.error(reason);
+            }
+        });
+        const { response } = requestXHR({ method: 'POST', path: '/201', body });
+
+        await expect(response).rejects.toBe(reason);
+        expect(body.locked).toBe(false);
     });
 });
 
@@ -150,6 +287,47 @@ describe('HEAD simulation fallback', () => {
 
         expect(result.headers).toEqual(mockHeaders);
         expect(result.body).toBeUndefined();
+    });
+
+    it('should preserve credential settings through HEAD fallback', async () => {
+        const credentials: (RequestCredentials | undefined)[] = [];
+        const toolkit = createToolkit(async (_input, init) => {
+            credentials.push(init?.credentials);
+
+            return credentials.length % 2 === 1
+                ? new Response(null, { status: 405 })
+                : new Response(new Uint8Array([1]), { status: 206 });
+        });
+        await toolkit.requestHead({ path: 'http://example.com/' });
+        await toolkit.requestHead({
+            path: 'http://example.com/',
+            withCredentials: true
+        });
+        expect(credentials).toEqual([
+            'same-origin',
+            'same-origin',
+            'include',
+            'include'
+        ]);
+    });
+
+    it('should not fall back to GET after HEAD cancellation', async () => {
+        const controller = new AbortController();
+        const reason = new Error('cancel HEAD');
+        let calls = 0;
+        const toolkit = createToolkit(async () => {
+            calls++;
+            controller.abort(reason);
+            throw reason;
+        });
+
+        await expect(
+            toolkit.requestHead({
+                path: 'http://example.com/',
+                signal: controller.signal
+            })
+        ).rejects.toBe(reason);
+        expect(calls).toBe(1);
     });
 
     it('should fall back to Range GET when HEAD is not supported', async () => {

@@ -17,6 +17,7 @@ export enum BodyRequestMethods {
 }
 
 export interface RequestOptions {
+    /** Include cross-origin credentials; same-origin credentials are permitted by default. */
     withCredentials?: boolean;
     timeout?: number;
     responseType?: XMLHttpRequestResponseType;
@@ -146,6 +147,26 @@ export class HTTPToolkit extends DataToolkit {
         return new TextEncoder().encode(raw).buffer as T;
     };
 
+    parseXHRResponse = async <B>(
+        request: XMLHttpRequest,
+        signal?: AbortSignal
+    ): Promise<Response<B>> => {
+        const { status, statusText, responseType } = request;
+        let body =
+            responseType && responseType !== 'text'
+                ? request.response
+                : request.responseText || request.response;
+        const headers = this.parseHeaders(request.getAllResponseHeaders());
+        const contentType = request.getResponseHeader('Content-Type') || '';
+
+        if (typeof body === 'string' && !contentType.includes('text'))
+            body = await this.parseBody(body, contentType);
+
+        signal?.throwIfAborted();
+
+        return { status, statusText, headers, body };
+    };
+
     requestXHR = <B>({
         method = 'GET',
         path,
@@ -161,32 +182,27 @@ export class HTTPToolkit extends DataToolkit {
 
         const request = new XMLHttpRequest();
         const header = new Headers(headers);
-        const bodyPromise =
-            body instanceof ReadableStream
-                ? Array.fromAsync(body).then(
-                      (parts: BlobPart[]) => new Blob(parts)
-                  )
-                : Promise.resolve(body);
-        const abort = () => request.abort();
-
-        signal?.addEventListener('abort', abort);
+        let abort: (() => void) | undefined;
+        let cancelBody: (() => void) | undefined;
 
         const response = new Promise<Response<B>>((resolve, reject) => {
+            if (signal?.aborted) return reject(signal.reason);
+
+            abort = () => {
+                reject(signal?.reason);
+                request.abort();
+                cancelBody?.();
+            };
+            signal?.addEventListener('abort', abort);
+
+            let completed = false;
+
             request.onreadystatechange = () => {
-                const { readyState, status, statusText, responseType } =
-                    request;
+                if (completed || request.readyState !== 4 || !request.status)
+                    return;
+                completed = true;
 
-                if (readyState !== 4 || (!status && !signal?.aborted)) return;
-
-                resolve({
-                    status,
-                    statusText,
-                    headers: this.parseHeaders(request.getAllResponseHeaders()),
-                    body:
-                        responseType && responseType !== 'text'
-                            ? request.response
-                            : request.responseText || request.response
-                });
+                this.parseXHRResponse<B>(request, signal).then(resolve, reject);
             };
             request.onerror = request.ontimeout = reject;
 
@@ -207,19 +223,31 @@ export class HTTPToolkit extends DataToolkit {
             Object.assign(request, rest);
             if (rest.responseType === 'json') request.responseType = 'text';
 
-            bodyPromise.then(body => request.send(body));
-        }).then(async ({ body, ...meta }) => {
-            signal?.throwIfAborted();
+            let bodyPromise = Promise.resolve(body);
 
-            const contentType = request.getResponseHeader('Content-Type') || '';
+            if (body instanceof ReadableStream) {
+                const reader = body.getReader();
+                cancelBody = () =>
+                    void reader.cancel(signal?.reason).catch(reject);
 
-            if (typeof body === 'string' && !contentType.includes('text'))
-                body = await this.parseBody(body, contentType);
-
-            return { ...meta, body };
+                bodyPromise = Array.fromAsync({
+                    [Symbol.asyncIterator]: () => ({
+                        next: () => reader.read()
+                    })
+                })
+                    .then(parts => new Blob(parts))
+                    .finally(() => {
+                        cancelBody = undefined;
+                        reader.releaseLock();
+                    });
+            }
+            bodyPromise
+                .then(body => !signal?.aborted && request.send(body))
+                .catch(reject);
         });
 
-        const cleanup = () => signal?.removeEventListener('abort', abort);
+        const cleanup = () =>
+            abort && signal?.removeEventListener('abort', abort);
         response.then(cleanup, cleanup);
 
         return {
@@ -287,7 +315,7 @@ export class HTTPToolkit extends DataToolkit {
         const response = fetch(path + '', {
             method,
             headers: requestHeaders,
-            credentials: withCredentials ? 'include' : 'omit',
+            credentials: withCredentials ? 'include' : 'same-origin',
             body,
             signal: signals[1] ? AbortSignal.any(signals) : signals[0],
             // @ts-expect-error https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests
@@ -391,7 +419,7 @@ export class HTTPToolkit extends DataToolkit {
         if (timeout) signals.push(AbortSignal.timeout(timeout));
 
         const fetchOptions: RequestInit = {
-            credentials: withCredentials ? 'include' : 'omit',
+            credentials: withCredentials ? 'include' : 'same-origin',
             signal: signals[1] ? AbortSignal.any(signals) : signals[0]
         };
         const toHeaders = (raw: Headers) =>
@@ -406,6 +434,7 @@ export class HTTPToolkit extends DataToolkit {
             });
             if (response.ok) return { headers: toHeaders(response.headers) };
         } catch {
+            fetchOptions.signal?.throwIfAborted();
             // HEAD not supported; fall through to simulation tiers
         }
 
@@ -426,6 +455,7 @@ export class HTTPToolkit extends DataToolkit {
                 body: await response.arrayBuffer()
             };
         } catch {
+            fetchOptions.signal?.throwIfAborted();
             // Server does not support Range requests; fall back to plain GET
         }
 
